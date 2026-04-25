@@ -287,42 +287,89 @@ function FoodAddModal({initialFood,initialMeal,onAdd,onClose}){
   const [mode,setMode]=useState(initialFood?"confirm":"search"); // search|confirm|manual
   const [query,setQuery]=useState("");
   const [results,setResults]=useState([]);
-  const [loading,setLoading]=useState(false);
   const [selected,setSelected]=useState(initialFood||null);
   const [qty,setQty]=useState("100");
   const [mealType,setMealType]=useState(initialMeal||"Pranzo");
   const [manual,setManual]=useState({name:"",kcal:"",p:"",c:"",f:""});
   const [netError,setNetError]=useState(false);
 
+  const debounceRef=useRef(null);
+  const [searchStatus,setSearchStatus]=useState("idle"); // idle|searching|done|error
+
+  const searchLocal=(q)=>{const ql=q.toLowerCase();return LOCAL_FOODS.filter(f=>f.name.toLowerCase().includes(ql));};
+
   const searchOFF=async(q)=>{
-    setLoading(true);setNetError(false);
-    try{
-      const r=await fetch(`https://world.openfoodfacts.org/cgi/search.pl?search_terms=${encodeURIComponent(q)}&json=1&page_size=20&fields=product_name,product_name_it,nutriments,code&search_simple=1&action=process`,{signal:AbortSignal.timeout(8000)});
-      const data=await r.json();
-      const mapped=(data.products||[]).filter(p=>p.nutriments&&p.nutriments['energy-kcal_100g']>0).map(p=>({
-        id:p.code,
-        name:(p.product_name_it||p.product_name||"Prodotto sconosciuto").slice(0,50),
-        kcal100:Math.round(p.nutriments['energy-kcal_100g']||0),
-        p100:round1(p.nutriments['proteins_100g']||0),
-        c100:round1(p.nutriments['carbohydrates_100g']||0),
-        f100:round1(p.nutriments['fat_100g']||0),
-        source:"off"
-      }));
-      setResults(mapped);
-    }catch{setNetError(true);setResults([]);}
-    setLoading(false);
+    const controller=new AbortController();
+    const timeoutId=setTimeout(()=>controller.abort(),12000);
+    // Try Italian endpoint first, then world as fallback
+    const urls=[
+      `https://it.openfoodfacts.org/cgi/search.pl?search_terms=${encodeURIComponent(q)}&search_simple=1&action=process&json=1&page_size=25&fields=product_name,product_name_it,brands,nutriments,code`,
+      `https://world.openfoodfacts.org/cgi/search.pl?search_terms=${encodeURIComponent(q)}&search_simple=1&action=process&json=1&page_size=25&fields=product_name,product_name_it,brands,nutriments,code`
+    ];
+    let lastErr=null;
+    for(const url of urls){
+      try{
+        const r=await fetch(url,{signal:controller.signal});
+        if(!r.ok){lastErr=new Error("HTTP "+r.status);continue;}
+        const data=await r.json();
+        const products=data.products||[];
+        if(products.length===0)continue;
+        clearTimeout(timeoutId);
+        const mapped=products
+          .filter(p=>p.nutriments&&(p.nutriments['energy-kcal_100g']>0||p.nutriments['energy-kcal']>0))
+          .map(p=>{
+            const brand=p.brands?p.brands.split(',')[0].trim():"";
+            const baseName=(p.product_name_it||p.product_name||"Prodotto").trim();
+            const fullName=brand&&!baseName.toLowerCase().includes(brand.toLowerCase())?`${baseName} (${brand})`:baseName;
+            return{
+              id:p.code||"off-"+Math.random(),
+              name:fullName.replace(/\s+/g," ").slice(0,60),
+              kcal100:Math.round(p.nutriments['energy-kcal_100g']||p.nutriments['energy-kcal']||0),
+              p100:round1(p.nutriments['proteins_100g']||0),
+              c100:round1(p.nutriments['carbohydrates_100g']||0),
+              f100:round1(p.nutriments['fat_100g']||0),
+              source:"off"
+            };
+          })
+          .filter(p=>p.kcal100>0&&p.name.length>1);
+        if(mapped.length>0)return mapped;
+      }catch(e){lastErr=e;continue;}
+    }
+    clearTimeout(timeoutId);
+    if(lastErr)throw lastErr;
+    return [];
   };
 
-  const searchLocal=(q)=>{
-    const ql=q.toLowerCase();
-    return LOCAL_FOODS.filter(f=>f.name.toLowerCase().includes(ql));
-  };
-
-  const handleSearch=()=>{
-    if(!query.trim())return;
-    const local=searchLocal(query);
+  const doSearch=async(q)=>{
+    const trimmed=q.trim();
+    if(!trimmed||trimmed.length<2)return;
+    setSearchStatus("searching");setNetError(false);
+    // Local results immediately
+    const local=searchLocal(trimmed);
     setResults(local);
-    if(local.length<3)searchOFF(query);
+    // OFF results
+    try{
+      const off=await searchOFF(trimmed);
+      const localIds=new Set(local.map(r=>r.id));
+      const merged=[...local,...off.filter(r=>!localIds.has(r.id))];
+      setResults(merged);
+      setSearchStatus("done");
+    }catch(e){
+      setNetError(true);
+      setSearchStatus(local.length>0?"done":"error");
+    }
+  };
+
+  const handleSearch=()=>doSearch(query);
+
+  const handleQueryChange=(val)=>{
+    setQuery(val);
+    if(debounceRef.current)clearTimeout(debounceRef.current);
+    if(val.trim().length>=2){
+      debounceRef.current=setTimeout(()=>doSearch(val),700);
+    }else{
+      setResults([]);setSearchStatus("idle");setNetError(false);
+    }
   };
 
   const handleSelect=(food)=>{setSelected(food);setMode("confirm");};
@@ -358,36 +405,70 @@ function FoodAddModal({initialFood,initialMeal,onAdd,onClose}){
 
         {/* SEARCH MODE */}
         {mode==="search"&&(<>
-          <div style={{display:"flex",gap:8,marginBottom:12}}>
-            <input className="inp" value={query} onChange={e=>setQuery(e.target.value)} onKeyDown={e=>e.key==="Enter"&&handleSearch()} placeholder="Es. petto di pollo, riso..." style={{flex:1}}/>
-            <button className="btn-a" onClick={handleSearch}>{loading?"...":"Cerca"}</button>
+          {/* Search input + button */}
+          <div style={{display:"flex",gap:8,marginBottom:8}}>
+            <div style={{flex:1,position:"relative"}}>
+              <input
+                className="inp"
+                value={query}
+                onChange={e=>handleQueryChange(e.target.value)}
+                onKeyDown={e=>e.key==="Enter"&&handleSearch()}
+                placeholder="Es. nutella, pollo, riso basmati..."
+                autoFocus
+              />
+              {searchStatus==="searching"&&(
+                <span style={{position:"absolute",right:12,top:"50%",transform:"translateY(-50%)",fontSize:14}}>⏳</span>
+              )}
+            </div>
+            <button className="btn-a" onClick={handleSearch} style={{whiteSpace:"nowrap",padding:"10px 16px"}}>Cerca</button>
           </div>
-          {netError&&<p style={{color:G.amber,fontSize:12,marginBottom:8}}>⚠ Rete non disponibile — mostro solo DB locale</p>}
+
+          {/* Status feedback */}
+          {query.trim().length>0&&query.trim().length<2&&(
+            <p style={{color:G.muted,fontSize:12,marginBottom:8}}>Scrivi almeno 2 caratteri…</p>
+          )}
+          {netError&&<p style={{color:G.amber,fontSize:12,marginBottom:8}}>⚠ Ricerca online non disponibile — risultati solo DB locale</p>}
+          {searchStatus==="error"&&!netError&&<p style={{color:G.red,fontSize:12,marginBottom:8}}>Errore di rete. Controlla la connessione o inserisci manualmente.</p>}
 
           <div style={{flex:1,overflowY:"auto"}}>
-            {/* Local DB quick picks */}
+            {/* Quick picks */}
             {!query&&(<>
-              <p style={{color:G.muted,fontSize:11,textTransform:"uppercase",letterSpacing:"0.07em",marginBottom:8}}>Alimenti comuni</p>
-              {LOCAL_FOODS.slice(0,12).map(f=>(
+              <p style={{color:G.muted,fontSize:11,textTransform:"uppercase",letterSpacing:"0.07em",marginBottom:8}}>⚡ Alimenti frequenti</p>
+              {LOCAL_FOODS.slice(0,15).map(f=>(
                 <div key={f.id} onClick={()=>handleSelect(f)} style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"10px 0",borderBottom:`1px solid ${G.border}`,cursor:"pointer"}}>
                   <p style={{fontSize:14}}>{f.name}</p>
                   <span style={{color:G.muted,fontSize:12}}>{f.kcal100} kcal/100g</span>
                 </div>
               ))}
             </>)}
+
             {/* Results */}
-            {results.length>0&&results.map((f,i)=>(
-              <div key={i} onClick={()=>handleSelect(f)} style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"10px 0",borderBottom:`1px solid ${G.border}`,cursor:"pointer"}}>
-                <div style={{flex:1,marginRight:8}}>
-                  <p style={{fontSize:13,fontWeight:500}}>{f.name}</p>
-                  <p style={{color:G.muted,fontSize:11,marginTop:2}}>P:{f.p100}g · C:{f.c100}g · G:{f.f100}g per 100g</p>
+            {results.length>0&&(<>
+              <p style={{color:G.muted,fontSize:11,textTransform:"uppercase",letterSpacing:"0.07em",marginBottom:8}}>
+                {results.length} risultati {searchStatus==="searching"?"(ricerca in corso…)":""}
+              </p>
+              {results.map((f,i)=>(
+                <div key={i} onClick={()=>handleSelect(f)} style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"10px 0",borderBottom:`1px solid ${G.border}`,cursor:"pointer"}}>
+                  <div style={{flex:1,marginRight:8}}>
+                    <p style={{fontSize:13,fontWeight:500}}>{f.name}</p>
+                    <p style={{color:G.muted,fontSize:11,marginTop:2}}>P:{f.p100}g · C:{f.c100}g · G:{f.f100}g per 100g</p>
+                  </div>
+                  <span style={{color:G.amber,fontSize:13,fontWeight:600,whiteSpace:"nowrap"}}>{f.kcal100} kcal</span>
                 </div>
-                <span style={{color:G.amber,fontSize:13,fontWeight:600,whiteSpace:"nowrap"}}>{f.kcal100} kcal</span>
+              ))}
+            </>)}
+
+            {/* No results */}
+            {query.trim().length>=2&&searchStatus==="done"&&results.length===0&&(
+              <div style={{textAlign:"center",padding:"20px 0"}}>
+                <p style={{color:G.muted,marginBottom:12}}>Nessun risultato per "{query}"</p>
+                <p style={{color:G.muted,fontSize:12,marginBottom:12}}>Prova con un termine più semplice (es. "nutella" invece di "nutella be ready")</p>
+                <button onClick={()=>setMode("manual")} style={{background:G.amberDim,border:`1px solid ${G.amber}30`,borderRadius:8,color:G.amber,padding:"8px 16px",cursor:"pointer",fontFamily:"'DM Sans',system-ui",fontSize:13,fontWeight:600}}>✏️ Inserisci manualmente</button>
               </div>
-            ))}
-            {query&&!loading&&results.length===0&&<p style={{color:G.muted,textAlign:"center",padding:"20px 0"}}>Nessun risultato — prova inserimento manuale</p>}
+            )}
           </div>
-          <button onClick={()=>setMode("manual")} style={{background:"none",border:"none",color:G.muted,cursor:"pointer",fontSize:13,fontFamily:"'DM Sans',system-ui",marginTop:12,textDecoration:"underline"}}>Non trovi l'alimento? Inserimento manuale →</button>
+
+          <button onClick={()=>setMode("manual")} style={{background:"none",border:"none",color:G.muted,cursor:"pointer",fontSize:12,fontFamily:"'DM Sans',system-ui",marginTop:10,textDecoration:"underline",textAlign:"left",padding:0}}>Non trovi l'alimento? Inserimento manuale →</button>
         </>)}
 
         {/* CONFIRM MODE */}
@@ -461,15 +542,38 @@ function DiarioTab({foodLog,addFood,removeFood,diet,dayType,setDayType,completed
 
   const handleBarcode=async(code)=>{
     setShowScanner(false);setLookingUp(true);
-    try{
-      const r=await fetch(`https://world.openfoodfacts.org/api/v0/product/${code}.json`,{signal:AbortSignal.timeout(8000)});
-      const data=await r.json();
-      if(data.status===1&&data.product){
-        const p=data.product;
-        const food={id:code,name:(p.product_name_it||p.product_name||"Prodotto").slice(0,60),kcal100:Math.round(p.nutriments?.['energy-kcal_100g']||0),p100:round1(p.nutriments?.['proteins_100g']||0),c100:round1(p.nutriments?.['carbohydrates_100g']||0),f100:round1(p.nutriments?.['fat_100g']||0),source:"barcode"};
-        setScanResult(food);setShowAdd(true);
-      }else{alert("Prodotto non trovato nel database. Prova la ricerca manuale.");}
-    }catch{alert("Errore di rete. Inserisci i dati manualmente.");}
+    const controller=new AbortController();
+    const timeoutId=setTimeout(()=>controller.abort(),10000);
+    const urls=[
+      `https://world.openfoodfacts.org/api/v0/product/${code}.json`,
+      `https://it.openfoodfacts.org/api/v0/product/${code}.json`
+    ];
+    let found=false;
+    for(const url of urls){
+      try{
+        const r=await fetch(url,{signal:controller.signal});
+        if(!r.ok)continue;
+        const data=await r.json();
+        if(data.status===1&&data.product){
+          const p=data.product;
+          const brand=p.brands?p.brands.split(',')[0].trim():"";
+          const baseName=(p.product_name_it||p.product_name||"Prodotto").trim();
+          const fullName=brand&&!baseName.toLowerCase().includes(brand.toLowerCase())?`${baseName} (${brand})`:baseName;
+          const food={
+            id:code,
+            name:fullName.slice(0,60),
+            kcal100:Math.round(p.nutriments?.['energy-kcal_100g']||p.nutriments?.['energy-kcal']||0),
+            p100:round1(p.nutriments?.['proteins_100g']||0),
+            c100:round1(p.nutriments?.['carbohydrates_100g']||0),
+            f100:round1(p.nutriments?.['fat_100g']||0),
+            source:"barcode"
+          };
+          setScanResult(food);setShowAdd(true);found=true;break;
+        }
+      }catch(e){continue;}
+    }
+    clearTimeout(timeoutId);
+    if(!found)alert("Prodotto non trovato. Inseriscilo manualmente.");
     setLookingUp(false);
   };
 
@@ -523,10 +627,11 @@ function DiarioTab({foodLog,addFood,removeFood,diet,dayType,setDayType,completed
         </div>
       </div>
 
-      {/* Add buttons */}
-      <div style={{display:"flex",gap:8,marginBottom:12}}>
-        <button onClick={()=>{setScanResult(null);setShowAdd(true);}} style={{flex:1,background:"#10B98118",border:`1px solid ${G.green}30`,borderRadius:12,color:G.green,padding:"12px",cursor:"pointer",fontFamily:"'DM Sans',system-ui",fontWeight:600,fontSize:13}}>+ Aggiungi alimento</button>
-        <button onClick={()=>setShowScanner(true)} style={{flex:1,background:"#3B82F618",border:`1px solid ${G.blue}30`,borderRadius:12,color:G.blue,padding:"12px",cursor:"pointer",fontFamily:"'DM Sans',system-ui",fontWeight:600,fontSize:13}}>📷 Scansiona</button>
+      {/* Add buttons - 3 entry points */}
+      <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:8,marginBottom:12}}>
+        <button onClick={()=>{setScanResult(null);setShowAdd(true);}} style={{background:"#10B98118",border:`1px solid ${G.green}30`,borderRadius:12,color:G.green,padding:"11px 6px",cursor:"pointer",fontFamily:"'DM Sans',system-ui",fontWeight:600,fontSize:12,lineHeight:1.3,textAlign:"center"}}>🔍 Cerca<br/>per nome</button>
+        <button onClick={()=>setShowScanner(true)} style={{background:"#3B82F618",border:`1px solid ${G.blue}30`,borderRadius:12,color:G.blue,padding:"11px 6px",cursor:"pointer",fontFamily:"'DM Sans',system-ui",fontWeight:600,fontSize:12,lineHeight:1.3,textAlign:"center"}}>📷 Scansiona<br/>barcode</button>
+        <button onClick={()=>{setScanResult(null);setShowAdd(true);}} style={{background:"#8B5CF618",border:`1px solid ${G.purple}30`,borderRadius:12,color:G.purple,padding:"11px 6px",cursor:"pointer",fontFamily:"'DM Sans',system-ui",fontWeight:600,fontSize:12,lineHeight:1.3,textAlign:"center"}} onClickCapture={e=>{e.stopPropagation();setScanResult(null);setShowAdd(true);setTimeout(()=>{const btns=document.querySelectorAll('button');btns.forEach(b=>{if(b.textContent.includes('manuale'))b.click();});},100);}}>✏️ Inserisci<br/>manuale</button>
       </div>
 
       {/* Entries by meal */}
